@@ -1,0 +1,101 @@
+name: Temporary E01e fast trace
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/temp-e01e-fast-trace.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  trace:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fast trace
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet requests
+          python3 - <<'PY'
+          import requests,time
+          from collections import defaultdict
+          from decimal import Decimal,getcontext
+          from datetime import datetime,timezone,timedelta
+          getcontext().prec=80
+          T='0xe01ecff2f6c4f2416e83e6861e8abf79b1c95950';START='2026-08-04T00:00:00.000000Z';B='https://eth.blockscout.com/api/v2'
+          A6='0xa6ae8e0d2e294018dd3e36caf6c828b79236f71d';F5='0xf5947f530b2a67b3d9ef211c10abba06c6c3a836'
+          s=requests.Session();s.headers.update({'user-agent':'Mozilla/5.0','accept':'application/json'})
+          def G(path,p=None):
+            for i in range(5):
+              r=s.get(B+path,params=p,timeout=60)
+              if r.status_code==429 or r.status_code>=500:time.sleep(i+1);continue
+              r.raise_for_status();return r.json()
+            raise RuntimeError(path)
+          def P(path,p=None,cut=START,maxp=50):
+            base=dict(p or {});q=base.copy();out=[]
+            for _ in range(maxp):
+              d=G(path,q);it=d.get('items') or []
+              if not it:break
+              oldest=None
+              for x in it:
+                st=x.get('timestamp');oldest=st or oldest
+                if not st or st>=cut:out.append(x)
+              n=d.get('next_page_params')
+              if not isinstance(n,dict) or not n or (oldest and oldest<cut):break
+              q={**base,**n}
+            return out
+          def H(x):return ((x or {}).get('hash') or '').lower() if isinstance(x,dict) else ''
+          def L(x):
+            x=x or {};a=[]
+            for k in ('name','ens_domain_name','implementation_name'):
+              if x.get(k):a.append(str(x[k]))
+            for k in ('public_tags','watchlist_names'):
+              for y in x.get(k) or []:
+                if isinstance(y,dict):
+                  z=y.get('display_name') or y.get('name') or y.get('label')
+                  if z:a.append(str(z))
+            return ';'.join(dict.fromkeys(a)) or '-'
+          def A(x):
+            q=x.get('total') or {};t=x.get('token') or {}
+            try:return Decimal(str(q.get('value') or 0))/(Decimal(10)**int(q.get('decimals',t.get('decimals',0)) or 0))
+            except:return Decimal(0)
+          def R(x):
+            try:return Decimal(str((x.get('token') or {}).get('exchange_rate') or 0))
+            except:return Decimal(0)
+          def S(x):return str((x.get('token') or {}).get('symbol') or '?')
+          def J(st):
+            if not st:return '-'
+            return datetime.fromisoformat(st.replace('Z','+00:00')).astimezone(timezone(timedelta(hours=9))).strftime('%Y-%m-%d %H:%M:%S JST')
+          now=datetime.now(timezone.utc);print('SNAPSHOT|jst=%s'%now.astimezone(timezone(timedelta(hours=9))).isoformat())
+          # Direct top-level transactions sent by target.
+          txs=P(f'/addresses/{T}/transactions',maxp=60)
+          sent={x.get('hash'):x for x in txs if H(x.get('from'))==T and x.get('hash')}
+          print('SENT_TXS|%s'%len(sent))
+          for h,x in sorted(sent.items(),key=lambda z:z[1].get('timestamp') or ''):
+            print('TX|jst=%s|hash=%s|to=%s|to_contract=%s|to_label=%s|method=%s|status=%s|value=%s'%(J(x.get('timestamp')),h,H(x.get('to')),(x.get('to') or {}).get('is_contract'),L(x.get('to')),x.get('method'),x.get('status'),x.get('value')))
+          # Outgoing ERC20 only, and retain only transfers whose top-level tx was sent by target.
+          outs=P(f'/addresses/{T}/token-transfers',{'type':'ERC-20','filter':'from'},maxp=80)
+          rows=[x for x in outs if H(x.get('from'))==T and x.get('transaction_hash') in sent]
+          print('DIRECT_TOKEN_ROWS|%s'%len(rows))
+          agg=defaultdict(lambda:{'usd':Decimal(0),'tok':defaultdict(Decimal),'obj':None,'tx':set(),'first':None,'last':None})
+          for x in sorted(rows,key=lambda z:z.get('timestamp') or ''):
+            h=x.get('transaction_hash');to=H(x.get('to'));v=A(x);usd=v*R(x);top=sent[h]
+            print('OUT|jst=%s|symbol=%s|amount=%s|usd=%s|to=%s|contract=%s|label=%s|tx=%s|top_to=%s|method=%s'%(J(x.get('timestamp')),S(x),v,usd,to,(x.get('to') or {}).get('is_contract'),L(x.get('to')),h,H(top.get('to')),top.get('method')))
+            a=agg[to];a['usd']+=usd;a['tok'][S(x)]+=v;a['obj']=x.get('to');a['tx'].add(h);st=x.get('timestamp');a['first']=min(a['first'],st) if a['first'] else st;a['last']=max(a['last'],st) if a['last'] else st
+          for to,a in sorted(agg.items(),key=lambda z:z[1]['usd'],reverse=True):print('DEST|to=%s|contract=%s|label=%s|usd=%s|tokens=%s|txs=%s|first=%s|last=%s'%(to,(a['obj'] or {}).get('is_contract'),L(a['obj']),a['usd'],','.join('%s=%s'%z for z in sorted(a['tok'].items())),len(a['tx']),J(a['first']),J(a['last'])))
+          # Current balances.
+          for x in G(f'/addresses/{T}/tokens',{'type':'ERC-20'}).get('items') or []:
+            t=x.get('token') or {};d=int(t.get('decimals') or 0);v=Decimal(str(x.get('value') or 0))/(Decimal(10)**d);u=v*Decimal(str(t.get('exchange_rate') or 0))
+            if v:print('HOLD|symbol=%s|amount=%s|usd=%s|token=%s'%(t.get('symbol'),v,u,t.get('address_hash')))
+          # Follow only EOA destinations plus known addresses one hop.
+          follow={to for to,a in agg.items() if not (a['obj'] or {}).get('is_contract')}|{A6,F5}
+          for f in sorted(follow):
+            z=P(f'/addresses/{f}/token-transfers',{'type':'ERC-20','filter':'from'},maxp=50)
+            b=defaultdict(lambda:{'usd':Decimal(0),'tok':defaultdict(Decimal),'obj':None,'tx':set(),'first':None,'last':None})
+            for x in z:
+              if H(x.get('from'))!=f:continue
+              to=H(x.get('to'));a=b[to];a['usd']+=A(x)*R(x);a['tok'][S(x)]+=A(x);a['obj']=x.get('to');a['tx'].add(x.get('transaction_hash'));st=x.get('timestamp');a['first']=min(a['first'],st) if a['first'] else st;a['last']=max(a['last'],st) if a['last'] else st
+            print('FOLLOW|from=%s|destinations=%s'%(f,len(b)))
+            for to,a in sorted(b.items(),key=lambda z:z[1]['usd'],reverse=True)[:20]:print('HOP2|from=%s|to=%s|contract=%s|label=%s|usd=%s|tokens=%s|txs=%s|first=%s|last=%s'%(f,to,(a['obj'] or {}).get('is_contract'),L(a['obj']),a['usd'],','.join('%s=%s'%z for z in sorted(a['tok'].items())),len(a['tx']),J(a['first']),J(a['last'])))
+          PY
