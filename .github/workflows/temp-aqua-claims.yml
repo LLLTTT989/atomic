@@ -1,0 +1,78 @@
+name: Temporary Aqua claims lookup
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/temp-aqua-claims.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  lookup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Find Merkl claim transfers
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet 'web3>=7,<8' requests
+          python3 - <<'PY'
+          from web3 import Web3
+          from hexbytes import HexBytes
+          from decimal import Decimal, getcontext
+          from datetime import datetime, timezone
+          import requests
+          getcontext().prec=80
+          TARGET='0xe01ecff2f6c4f2416e83e6861e8abf79b1c95950'
+          DIST='0x3ef3d8ba38ebe18db133cec108f4d14ce00dd9ae'
+          TOKENS={
+            '0x111111111117dc0aa78b770fa6a738034120c302':('1INCH',18),
+            '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48':('USDC',6),
+            '0x1f9840a85d5af5bf1d1762f925bdaddc4201f984':('UNI',18),
+          }
+          w3=None
+          for rpc in ['https://ethereum-rpc.publicnode.com','https://eth.llamarpc.com','https://1rpc.io/eth']:
+            try:
+              c=Web3(Web3.HTTPProvider(rpc,request_kwargs={'timeout':60})); latest=c.eth.block_number; w3=c; print('RPC|%s|latest=%s' % (rpc,latest)); break
+            except Exception as e: print('RPC_FAIL|%s|%r' % (rpc,e))
+          if w3 is None: raise SystemExit('no rpc')
+          TRANSFER=Web3.keccak(text='Transfer(address,address,uint256)').hex()
+          from_topic='0x'+'0'*24+DIST[2:]
+          to_topic='0x'+'0'*24+TARGET[2:]
+          cache={}
+          def ts(block):
+            if block not in cache: cache[block]=int(w3.eth.get_block(block)['timestamp'])
+            return cache[block]
+          def logs(address,start,end,chunk=10000):
+            out=[]
+            for a in range(start,end+1,chunk):
+              b=min(end,a+chunk-1)
+              try: out += list(w3.eth.get_logs({'fromBlock':a,'toBlock':b,'address':Web3.to_checksum_address(address),'topics':[TRANSFER,from_topic,to_topic]}))
+              except Exception as e:
+                print('CHUNK_FAIL|%s|%s|%r' % (a,b,e))
+                for aa in range(a,b+1,1000):
+                  bb=min(b,aa+999)
+                  try: out += list(w3.eth.get_logs({'fromBlock':aa,'toBlock':bb,'address':Web3.to_checksum_address(address),'topics':[TRANSFER,from_topic,to_topic]}))
+                  except Exception as ee: print('SMALL_FAIL|%s|%s|%r' % (aa,bb,ee))
+            return out
+          all_claims=[]
+          for token,(symbol,decimals) in TOKENS.items():
+            for l in logs(token,25550000,latest):
+              raw=int.from_bytes(HexBytes(l['data']),'big'); block=int(l['blockNumber']); stamp=ts(block)
+              all_claims.append((stamp,block,symbol,Decimal(raw)/(Decimal(10)**decimals),l['transactionHash'].hex()))
+          for x in sorted(all_claims): print('CLAIM_TRANSFER|utc=%s|jst=%s|block=%s|symbol=%s|amount=%s|tx=%s' % (datetime.fromtimestamp(x[0],timezone.utc).isoformat(),datetime.fromtimestamp(x[0]+9*3600,timezone.utc).strftime('%Y-%m-%d %H:%M:%S JST'),x[1],x[2],x[3],x[4]))
+          print('CLAIM_COUNT|%s' % len(all_claims))
+          sums={}
+          for x in all_claims: sums[x[2]]=sums.get(x[2],Decimal(0))+x[3]
+          for symbol,total in sorted(sums.items()): print('CLAIM_SUM|%s|%s' % (symbol,total))
+
+          # Latest direct wallet transactions and ERC-20 movements from Blockscout.
+          for kind,url in [('TX',f'https://eth.blockscout.com/api/v2/addresses/{TARGET}/transactions'),('TOKEN',f'https://eth.blockscout.com/api/v2/addresses/{TARGET}/token-transfers?type=ERC-20')]:
+            r=requests.get(url,timeout=60,headers={'user-agent':'Mozilla/5.0','accept':'application/json'}); print('BLOCKSCOUT|%s|status=%s' % (kind,r.status_code))
+            if not r.ok: print('BODY|%s' % r.text[:500]); continue
+            for item in r.json().get('items',[])[:30]:
+              if kind=='TX': print('DIRECT_TX|timestamp=%s|hash=%s|from=%s|to=%s|method=%s|status=%s' % (item.get('timestamp'),item.get('hash'),(item.get('from') or {}).get('hash'),(item.get('to') or {}).get('hash'),item.get('method'),item.get('status')))
+              else:
+                tok=item.get('token') or {}; print('TOKEN_MOVE|timestamp=%s|tx=%s|symbol=%s|total=%s|from=%s|to=%s' % (item.get('timestamp'),item.get('transaction_hash'),tok.get('symbol'),item.get('total'),(item.get('from') or {}).get('hash'),(item.get('to') or {}).get('hash')))
+          PY
